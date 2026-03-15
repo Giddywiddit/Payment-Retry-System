@@ -1,6 +1,6 @@
 # Payment Retry System
 
-A backend service that processes payment events and automatically retries failed transactions. When a payment fails, it is queued for retry using a stepped delay schedule. After all retries are exhausted, it is moved to a dead-letter state for manual review.
+A backend service that processes payment events and automatically retries failed transactions. When a payment fails, it is queued for retry using a stepped delay schedule. After all retries are exhausted, it is moved to a dead letter state for manual review.
 
 ## Architecture
 
@@ -53,8 +53,8 @@ POST/payments
 
 ```bash
 # 1. Clone the repo
-git clone https://github.com/Giddywiddit/payment-retry-system.git
-cd payment-retry-system
+git clone https://github.com/Giddywiddit/Payment-Retry-System.git
+cd Payment-Retry-System
 
 # 2. Start all services (API, worker, PostgreSQL, Redis)
 docker-compose up --build
