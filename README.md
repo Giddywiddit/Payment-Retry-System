@@ -5,7 +5,7 @@ A backend service that processes payment events and automatically retries failed
 ## Architecture
 
 ```
-POST /payments
+POST/payments
       │
       ▼
  FastAPI API  ──── idempotency check ────► return existing record
@@ -38,11 +38,11 @@ POST /payments
 
 ## Key Concepts Implemented
 
-- **Idempotency** — duplicate requests with the same `idempotency_key` return the original record, preventing double charges
-- **Exponential backoff** — retries scheduled at 10 min → 1 hr → 24 hr intervals
-- **Dead-letter queue** — payments that exhaust all retries are flagged for manual review
-- **Async workers** — payment processing is decoupled from the API via Celery, so the API stays fast and non-blocking
-- **Audit trail** — every attempt (success or failure) is logged to `retry_events` table
+- **Idempotency** - duplicate requests with the same `idempotency_key` return the original record, preventing double charges
+- **Exponential backoff** - retries scheduled at 10 min → 1 hr → 24 hr intervals
+- **Dead-letter queue** - payments that exhaust all retries are flagged for manual review
+- **Async workers** - payment processing is decoupled from the API via Celery, so the API stays fast and non-blocking
+- **Audit trail** - every attempt (success or failure) is logged to `retry_events` table
 
 ## Getting Started
 
