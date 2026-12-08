@@ -1,94 +1,85 @@
-import random
 import logging
-from datetime import datetime
 from celery import Task
-from app.workers.celery_app import celery_app
-from app.core.database import SessionLocal
+from sqlalchemy import update
+
 from app.core.config import settings
-from app.models.payment import Payment, PaymentStatus, RetryEvent
+from app.core.database import SessionLocal
+from app.gateways import get_gateway
+from app.models.payment import Payment, PaymentStatus, RetryEvent, utcnow
+from app.workers.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
-
-
-def _simulate_payment_gateway(payment: Payment) -> bool:
-    """
-    Simulates an external payment gateway call.
-    In production, replace with a real gateway SDK (Stripe, Adyen, etc.)
-    Returns True on success, raises on failure.
-    """
-    # Simulate ~60% success rate for demo purposes
-    if random.random() < 0.6:
-        return True
-    raise Exception("Gateway declined: insufficient funds")
 
 
 @celery_app.task(bind=True, name="process_payment")
 def process_payment(self: Task, payment_id: str):
     """
-    Attempt to process a payment. On failure, schedules the next retry
-    using exponential backoff. After MAX_RETRIES, moves to dead-letter.
+    Attempt to process a payment. On failure, schedules the next retry after
+    RETRY_DELAYS[n]. When every retry has failed, moves it to dead-letter.
     """
     db = SessionLocal()
     try:
-        payment = db.query(Payment).filter(Payment.id == payment_id).first()
-        if not payment:
-            logger.error(f"Payment {payment_id} not found")
-            return
-
-        if payment.status in (PaymentStatus.SUCCESS, PaymentStatus.DEAD_LETTER):
-            logger.info(f"Payment {payment_id} already in terminal state: {payment.status}")
-            return
-
-        payment.status = PaymentStatus.PROCESSING
-        payment.updated_at = datetime.utcnow()
+        # Claim the payment: only one worker can move it from pending/failed to processing,
+        # so a task delivered twice (task_acks_late redelivers after a worker crash) cannot
+        # charge it twice. A claimed payment whose worker died stays in processing for review.
+        claimed = db.execute(
+            update(Payment)
+            .where(Payment.id == payment_id, Payment.status.in_([PaymentStatus.PENDING, PaymentStatus.FAILED]))
+            .values(status=PaymentStatus.PROCESSING, updated_at=utcnow())
+        ).rowcount
         db.commit()
+        if not claimed:
+            logger.info(f"Payment {payment_id} not processed: missing, or already processing or finished")
+            return
 
+        payment = db.get(Payment, payment_id)
         attempt = payment.retry_count + 1
         logger.info(f"Processing payment {payment_id} - attempt {attempt}")
 
         try:
-            _simulate_payment_gateway(payment)
-
-            # Success path
-            payment.status = PaymentStatus.SUCCESS
-            payment.updated_at = datetime.utcnow()
-            _log_event(db, payment_id, attempt, "success")
-            logger.info(f"Payment {payment_id} succeeded on attempt {attempt}")
-
+            get_gateway().charge(
+                idempotency_key=payment.idempotency_key,
+                amount=payment.amount,
+                currency=payment.currency,
+                recipient=payment.recipient,
+            )
+        # Any error counts as a failed attempt, including a timeout where the charge may have gone
+        # through: the retry sends the same idempotency key, so the provider does not charge twice.
         except Exception as e:
             error_msg = str(e)
             logger.warning(f"Payment {payment_id} attempt {attempt} failed: {error_msg}")
             payment.retry_count = attempt
+            payment.updated_at = utcnow()
             _log_event(db, payment_id, attempt, "failed", error_msg)
 
-            if attempt >= settings.MAX_RETRIES:
-                # Dead-letter: no more retries
+            if attempt > len(settings.RETRY_DELAYS):
                 payment.status = PaymentStatus.DEAD_LETTER
-                payment.updated_at = datetime.utcnow()
                 logger.warning(f"Payment {payment_id} moved to dead-letter after {attempt} attempts")
+                db.commit()
             else:
-                # Schedule next retry with backoff delay
                 delay = settings.RETRY_DELAYS[attempt - 1]
                 payment.status = PaymentStatus.FAILED
-                payment.updated_at = datetime.utcnow()
-                process_payment.apply_async(
-                    args=[payment_id],
-                    countdown=delay
-                )
-                logger.info(f"Payment {payment_id} retry {attempt + 1} scheduled in {delay}s")
+                # Commit before scheduling, so the retry never reads the payment before this attempt is saved.
+                db.commit()
+                process_payment.apply_async(args=[payment_id], countdown=delay)
+                logger.info(f"Payment {payment_id} retry {attempt} scheduled in {delay}s")
+            return
 
+        payment.status = PaymentStatus.SUCCESS
+        payment.updated_at = utcnow()
+        _log_event(db, payment_id, attempt, "success")
         db.commit()
+        logger.info(f"Payment {payment_id} succeeded on attempt {attempt}")
 
     finally:
         db.close()
 
 
 def _log_event(db, payment_id: str, attempt: int, status: str, error: str = None):
-    event = RetryEvent(
+    db.add(RetryEvent(
         payment_id=payment_id,
         attempt_number=attempt,
         status=status,
         error_message=error,
-        attempted_at=datetime.utcnow()
-    )
-    db.add(event)
+        attempted_at=utcnow()
+    ))

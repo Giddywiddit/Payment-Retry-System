@@ -1,4 +1,5 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from typing import Optional
 from app.core.database import get_db
@@ -9,23 +10,33 @@ from app.workers.tasks import process_payment
 router = APIRouter()
 
 
+def _same_request(payment: Payment, payload: PaymentCreate) -> bool:
+    return (payment.amount, payment.currency, payment.recipient) == (payload.amount, payload.currency, payload.recipient)
+
+
+def _replay(payment: Payment, payload: PaymentCreate, response: Response) -> Payment:
+    """A repeat of an earlier request: return the original payment, with 200 instead of 201."""
+    if not _same_request(payment, payload):
+        raise HTTPException(status_code=409, detail="This idempotency_key was already used for a different payment")
+    response.status_code = 200
+    return payment
+
+
 @router.post("/payments", response_model=PaymentResponse, status_code=201)
 def create_payment(
     payload: PaymentCreate,
+    response: Response,
     db: Session = Depends(get_db)
 ):
     """
     Create and queue a new payment.
-    Idempotency key prevents duplicate submissions — if a key already exists,
-    the original payment record is returned instead of creating a new one.
+    Idempotency key prevents duplicate submissions: repeating a request with the same key
+    returns the original payment (200) instead of creating a new one. Reusing a key for a
+    different amount, currency or recipient is rejected (409).
     """
-    existing = db.query(Payment).filter(
-        Payment.idempotency_key == payload.idempotency_key
-    ).first()
-
+    existing = db.query(Payment).filter(Payment.idempotency_key == payload.idempotency_key).first()
     if existing:
-        # Idempotent response — same key, same result
-        return existing
+        return _replay(existing, payload, response)
 
     payment = Payment(
         idempotency_key=payload.idempotency_key,
@@ -35,7 +46,14 @@ def create_payment(
         status=PaymentStatus.PENDING
     )
     db.add(payment)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # Another request with the same key was inserted between the check above and this
+        # commit. The unique index on idempotency_key makes exactly one of them win.
+        db.rollback()
+        winner = db.query(Payment).filter(Payment.idempotency_key == payload.idempotency_key).one()
+        return _replay(winner, payload, response)
     db.refresh(payment)
 
     # Dispatch to Celery worker queue immediately
